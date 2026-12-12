@@ -1,6 +1,6 @@
 # AWS deployment notes
 
-These recommendations apply to the EC2 Auto Scaling deployment. The [application requirements](../README.md#production-and-deployment-readiness) also support other providers.
+These recommendations apply to the EC2 Auto Scaling deployment. The production requirements in the gallery-backend README apply across providers.
 
 - **EC2 and ALB.** Terminate HTTPS at the ALB. Route `/api/*` to the backend and keep the browser on the same origin. Restrict the backend port to the ALB security group. Set `TRUSTED_PROXY_CIDRS` to the actual ALB subnet ranges and retain [append mode](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/x-forwarded-headers.html). Confirm the [ALB idle timeout](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/edit-load-balancer-attributes.html) accommodates image processing and storage writes. Keep backend connection idle time longer than the ALB's.
 - **Health and scaling.** Use `/api/ready` to assess routing readiness and `/api/health` to check the process. If the Auto Scaling group uses [ELB health checks for replacement](https://docs.aws.amazon.com/autoscaling/ec2/userguide/health-checks-overview.html), a shared database outage could trigger fleet-wide replacements. Use a dependency-independent replacement signal. Coordinate deregistration delay, instance termination and the application's 120-second drain period.

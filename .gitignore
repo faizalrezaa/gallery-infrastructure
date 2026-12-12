@@ -1,0 +1,20 @@
+.DS_Store
+
+# Local secrets and test output
+.env
+.env.*
+!.env.example
+.aws/
+*.key
+*.pem
+*.log
+*.sql.dump
+/coverage/
+/tmp/
+
+# Local infrastructure state and variable inputs
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
