@@ -1,0 +1,56 @@
+resource "aws_cloudfront_origin_access_control" "media" {
+  name                              = "gallery-media-oac"
+  description                       = "CloudFront access to private media bucket"
+  origin_access_control_origin_type = "s3"
+
+  signing_behavior = "always"
+  signing_protocol = "sigv4"
+}
+
+variable "cloudfront_key_group_id" {
+  description = "Trusted key group for private media access"
+  type        = string
+}
+
+resource "aws_cloudfront_distribution" "media" {
+  enabled         = true
+  is_ipv6_enabled = true
+  comment         = "Gallery private media distribution"
+  price_class     = "PriceClass_All"
+
+  origin {
+    domain_name              = aws_s3_bucket.media.bucket_regional_domain_name
+    origin_id                = "gallery-media-s3"
+    origin_access_control_id = aws_cloudfront_origin_access_control.media.id
+  }
+
+  default_cache_behavior {
+    target_origin_id       = "gallery-media-s3"
+    viewer_protocol_policy = "redirect-to-https"
+
+    allowed_methods = ["GET", "HEAD"]
+    cached_methods  = ["GET", "HEAD"]
+
+    compress = true
+
+    # AWS managed CachingOptimized policy
+    cache_policy_id = "658327ea-f89d-4fab-a63d-7e88639e58f6"
+
+    trusted_key_groups = [var.cloudfront_key_group_id]
+  }
+
+  restrictions {
+    geo_restriction {
+      restriction_type = "none"
+    }
+  }
+
+  viewer_certificate {
+    cloudfront_default_certificate = true
+  }
+
+  tags = {
+    Name    = "gallery-media-cdn"
+    Project = "film-gallery"
+  }
+}

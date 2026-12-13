@@ -165,3 +165,77 @@ resource "aws_iam_role_policy" "infrastructure_kms" {
     ]
   })
 }
+
+resource "aws_iam_role_policy" "infrastructure_application_read" {
+  name = "terraform-application-read"
+  role = aws_iam_role.infrastructure_plan.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+
+    Statement = [
+      {
+        Sid    = "ReadApplicationInfrastructure"
+        Effect = "Allow"
+
+        Action = [
+          "ec2:Describe*",
+          "elasticloadbalancing:Describe*",
+          "autoscaling:Describe*",
+          "rds:Describe*",
+          "rds:ListTagsForResource",
+          "acm:DescribeCertificate",
+          "acm:ListTagsForCertificate",
+          "logs:DescribeLogGroups",
+          "logs:ListTagsForResource",
+          "ssm:DescribeParameters"
+        ]
+
+        Resource = "*"
+      },
+      {
+        Sid    = "ReadApplicationIAM"
+        Effect = "Allow"
+
+        Action = [
+          "iam:GetRole",
+          "iam:GetRolePolicy",
+          "iam:ListRolePolicies",
+          "iam:ListAttachedRolePolicies",
+          "iam:ListInstanceProfilesForRole",
+          "iam:ListRoleTags",
+          "iam:GetInstanceProfile"
+        ]
+
+        Resource = [
+          "arn:aws:iam::*:role/gallery-frontend-role",
+          "arn:aws:iam::*:role/gallery-backend-role",
+          "arn:aws:iam::*:role/gallery-db-admin-role",
+          "arn:aws:iam::*:instance-profile/gallery-*"
+        ]
+      },
+      {
+        Sid    = "ReadMediaBucket"
+        Effect = "Allow"
+
+        Action = [
+          "s3:ListBucket",
+          "s3:GetBucket*",
+          "s3:GetEncryptionConfiguration"
+        ]
+
+        Resource = "arn:aws:s3:::gallery-media-*"
+      },
+      {
+        Sid    = "ReadPublicAMIParameter"
+        Effect = "Allow"
+
+        Action = [
+          "ssm:GetParameter"
+        ]
+
+        Resource = "arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64"
+      }
+    ]
+  })
+}
