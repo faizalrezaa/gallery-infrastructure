@@ -1,0 +1,112 @@
+name: Infrastructure CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+  AWS_REGION: us-east-1
+
+jobs:
+  validate:
+    name: Validate Terraform
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        directory: [bootstrap, foundation]
+
+    defaults:
+      run:
+        working-directory: ${{ matrix.directory }}
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive
+
+      - name: Initialize Terraform
+        run: terraform init -backend=false
+
+      - name: Validate Terraform
+        run: terraform validate
+
+      - name: Scan infrastructure
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: ${{ matrix.directory }}
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+
+  plan:
+    name: Terraform Plan
+    needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        working-directory: foundation
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Initialize Terraform
+        run: terraform init -no-color
+
+      - name: Terraform plan
+        run: |
+          EXIT_CODE=0
+
+          terraform plan \
+            -no-color \
+            -detailed-exitcode \
+            -lock-timeout=60s \
+            > "$RUNNER_TEMP/terraform-plan.log" 2>&1 \
+            || EXIT_CODE=$?
+
+          rm -f "$RUNNER_TEMP/terraform-plan.log"
+
+          case "$EXIT_CODE" in
+            0)
+              echo "Terraform plan successful: no changes."
+              ;;
+            2)
+              echo "Terraform plan successful: changes detected."
+              ;;
+            *)
+              echo "::error::Terraform plan failed. Investigate locally."
+              exit 1
+              ;;
+          esac
