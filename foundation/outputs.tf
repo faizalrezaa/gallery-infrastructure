@@ -20,3 +20,8 @@ output "github_oidc_provider_arn" {
 
   value = aws_iam_openid_connect_provider.github.arn
 }
+
+output "infrastructure_plan_role_arn" {
+  description = "IAM Role ARN for infrastructure CI"
+  value       = aws_iam_role.infrastructure_plan.arn
+}
