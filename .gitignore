@@ -18,3 +18,12 @@
 *.tfstate.*
 *.tfvars
 *.tfvars.json
+
+# Terraform saved plans
+*.tfplan
+
+# Terraform local overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
