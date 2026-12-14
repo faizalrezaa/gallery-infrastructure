@@ -1,114 +1,147 @@
 # Film Gallery on AWS
 
-An AWS Cloud Engineer portfolio project that uses a film photography gallery to demonstrate Terraform provisioning, private application networking, and a scanned container release pipeline. The gallery publishes photos by roll or collection and provides a private workspace for uploads and curation.
+## Project overview
 
-**Live demo URL** · [gallery.frlabs.my.id](https://gallery.frlabs.my.id) (configured domain, live availability unverified).
+This project uses Terraform to deploy a film photography gallery in `us-east-1`. A public load balancer routes requests to private Next.js and Go containers. Separate EC2 Auto Scaling groups let the gallery and its API scale independently while PostgreSQL and S3 keep data outside replaceable instances.
 
-**Stack** · AWS in `us-east-1`, Terraform, GitHub Actions, Trivy, Docker, Next.js, Go, and PostgreSQL 16.
+**Deployment status** — The environment was torn down to limit costs. During validation, the backend scaled from **one to two instances and back to one** under a controlled CPU stress test.
 
-[Gallery frontend](https://github.com/faizalrezaa/gallery-frontend) · [Gallery backend](https://github.com/faizalrezaa/gallery-backend)
+## Architecture diagram
 
-## Architecture
+![AWS architecture showing HTTPS routing, six subnets across two Availability Zones, private EC2 groups, PostgreSQL, S3 and GitHub Actions integration](docs/images/architecture.png)
 
-The diagram shows the resources defined in the working tree and the configured browser traffic path. Public, application, and database subnet tiers each span two Availability Zones.
+Generated with [TerraVision](https://github.com/patrickchugh/terravision) from a graph of the Terraform resources, with the layout adjusted for readability. AZ 1 and AZ 2 represent the first two available zones. Each group can use either zone.
 
-```mermaid
-flowchart TB
-    Browser["Browser"]
-    AppCI["Frontend and backend GitHub Actions<br/>Check, test, build, and scan"]
-    InfraCI["Infrastructure GitHub Actions<br/>Validate and scan bootstrap and foundation"]
-    Operator["Operator<br/>Manual Terraform apply and instance refresh"]
+## AWS infrastructure and networking
 
-    subgraph AWS["AWS · us-east-1"]
-        ECR["Amazon ECR"]
-        State[("S3 Terraform state · AWS KMS")]
-        ACM["AWS Certificate Manager"]
-        Media[("Private S3 media")]
-        SSM["SSM Parameter Store"]
-        Logs["CloudWatch Logs"]
+| Traffic path | Design decision |
+| --- | --- |
+| Browser → Application Load Balancer | The ALB redirects HTTP to HTTPS and terminates TLS with an ACM certificate. Path routing keeps both services on one origin. |
+| ALB → private EC2 | The default route serves Next.js on HTTP port 3000. `/api` and `/api/*` reach Go on HTTP port 8080. Security groups accept these connections only from the ALB. |
+| API → data | The API verifies the RDS certificate and hostname on port 5432. Isolated database subnets have no internet route. Encrypted, Single-AZ PostgreSQL 16 keeps seven days of backups but has no standby. |
+| Private subnets → AWS services | An S3 gateway endpoint keeps media transfers off the NAT gateway. The API handles uploads to a private, encrypted bucket. Both application subnets share one NAT gateway for other outbound HTTPS traffic, reducing fixed costs at the expense of a shared failure point and possible cross-zone charges. |
 
-        subgraph VPC["Gallery VPC · two Availability Zones"]
-            IGW["Internet gateway"]
-            subgraph Public["Public subnets"]
-                ALB["Internet-facing Application Load Balancer"]
-                NAT["Single NAT gateway"]
-            end
-            subgraph Private["Private application subnets"]
-                FE["Next.js · EC2 Auto Scaling group"]
-                BE["Go API · EC2 Auto Scaling group"]
-                Endpoint["S3 gateway endpoint"]
-            end
-            subgraph Isolated["Isolated database subnets"]
-                DB[("Single-AZ RDS PostgreSQL")]
-            end
-        end
-    end
+## Infrastructure as Code and Terraform state management
 
-    Browser -->|HTTP 80 / HTTPS 443| IGW --> ALB
-    ACM -->|TLS certificate| ALB
-    ALB -->|Default · HTTP 3000| FE
-    ALB -->|"/api and /api/* · HTTP 8080"| BE
-    BE -->|TLS · 5432| DB
-    BE --> Endpoint --> Media
-    FE & BE -->|Outbound HTTPS| NAT --> IGW
-    FE & BE -->|Pull selected image tags| ECR
-    BE -->|Read runtime secrets| SSM
-    FE & BE -->|Container logs| Logs
+[Bootstrap](bootstrap/) uses local state to create a private, versioned S3 bucket and a rotating KMS key. Both have Terraform destruction protection. [Foundation](foundation/) manages GitHub trust, CI roles and ECR. [Application](application/) owns the network and gallery runtime.
 
-    AppCI -->|GitHub OIDC · publish main SHA| ECR
-    InfraCI -->|GitHub OIDC · foundation plan on main| State
-    Operator -->|State and locks| State
-    Operator -.->|Provision or update| VPC
+Foundation and application use separate S3 state keys with KMS encryption and native S3 lockfiles. This lets an operator rebuild the gallery without replacing the image repositories or CI roles.
+
+## CI pipeline and GitHub OIDC authentication
+
+- [Infrastructure CI](.github/workflows/ci.yml) runs manually via `workflow_dispatch` because the AWS foundation was intentionally removed. It checks formatting, initializes without a backend, validates Terraform and runs Trivy on **bootstrap and foundation**. Application is outside this matrix. Only runs on `main` proceed to the foundation plan after validation. The workflow reports the result without publishing the plan.
+- Frontend CI checks TypeScript and runs tests. Backend CI runs `go vet` and `go test`. Both build Docker images and block high or critical Trivy findings. Successful pushes to `main` publish immutable commit-SHA tags to ECR, which also scans on push.
+- GitHub OIDC supplies short-lived AWS credentials. Trust policies check the audience, repository identity and branch. Each application role publishes only to its own repository. The infrastructure role can read state and manage locks. **Deployment is manual.**
+
+**Run infrastructure CI after redeployment**
+
+1. Restore the bootstrap state backend and redeploy foundation. Set this repository’s Actions variable `AWS_ROLE_ARN` to the new `infrastructure_plan_role_arn` output.
+2. Once the manual workflow is on the default branch, open **Actions → Infrastructure CI → Run workflow**. Select `main` and click **Run workflow**.
+3. Check both **Validate Terraform** jobs, then **Terraform Plan**. Other branches run validation only.
+
+## Security and IAM
+
+Instances have no public IPs or inbound SSH rules. Session Manager provides administrative access. Launch templates require IMDSv2 and encrypt root volumes. Containers run with read-only root filesystems and all Linux capabilities dropped.
+
+Each EC2 role pulls its own image and writes to its own CloudWatch log group with seven-day retention. The backend also accesses media objects and reads only the application database password and JWT key from Parameter Store. Terraform uses ephemeral inputs and write-only arguments for secrets. The database master password stays outside the API runtime.
+
+<a id="deployment-status-and-evidence"></a>
+
+## Auto Scaling and validation
+
+Both groups target **60% average CPU** and allow one to two instances per enabled tier. The backend starts at zero for database setup. ELB health checks use `/` and `/api/ready`. Because readiness depends on PostgreSQL, a database outage can trigger backend replacements.
+
+The CPU stress test verified the backend target tracking policy. It did not measure application throughput, latency or concurrent user capacity.
+
+| CPU utilization | Scaling activity |
+| --- | --- |
+| [![Backend CPU spikes near 100% and returns to baseline](docs/images/asg-in-out.png)](docs/images/asg-in-out.png) | [![Backend scaling activity with successful launch and termination events](docs/images/asg-activity.png)](docs/images/asg-activity.png) |
+| CPU rose to nearly 100% and fell after the stress ended. | The top two events show target tracking raising capacity from 1 to 2, then lowering it to 1. Earlier health replacements are separate events. |
+
+## Application preview
+
+![Dark gallery page with a cat photograph and navigation for Rolls, Browse, Collections and About](docs/images/web-preview.png)
+
+The public gallery during the deployment, with a featured photograph and links to rolls and collections.
+
+## Deployment instructions
+
+<details>
+<summary>Manual deployment — bootstrap → foundation → application</summary>
+
+Use Terraform 1.11+, authorized AWS credentials for `us-east-1`, DNS control, GitHub Actions access to all three repositories and Session Manager access. Start in the repository root. Review each plan before approving changes. Keep state, plans and private inputs out of Git.
+
+### 1. Bootstrap the state backend
+
+```sh
+terraform -chdir=bootstrap init
+terraform -chdir=bootstrap apply
 ```
 
-## Infrastructure and engineering decisions
+Securely back up local state. Use `state_bucket_name` and `terraform_state_kms_key_arn` to match both downstream `backend.tf` files and the state permissions in `foundation/iam_infrastructure.tf` to your account. Check the GitHub owner, repository IDs and branch against the OIDC subjects, including the hardcoded infrastructure repository ID.
 
-| Area | Configuration and trade-off |
-| --- | --- |
-| Networking and HTTPS | A public ALB redirects HTTP to HTTPS and terminates TLS with a DNS-validated ACM certificate. It forwards requests over HTTP to private EC2 targets. An S3 gateway endpoint keeps media traffic off the NAT gateway. One NAT gateway serves both application subnets, reducing fixed cost at the expense of shared egress and possible cross-AZ charges. |
-| Compute and availability | Separate Amazon Linux 2023 Auto Scaling groups target 60% average CPU and can place instances across two AZs. Small burstable instances and a range of one to two instances per enabled tier limit cost. The backend starts at zero until database initialization. |
-| Data and media | Encrypted, private RDS PostgreSQL 16 uses gp3 storage and seven-day backups. The Single-AZ instance trades standby capacity for lower cost. The API enforces photo visibility and serves approved variants from a private, encrypted S3 bucket with Block Public Access. The AWS deployment uses multipart uploads through Go. |
-| Observability | ALB target groups feed EC2 Auto Scaling health checks. Docker sends frontend and backend logs to separate CloudWatch log groups with seven-day retention. The Go API exposes `/api/health` for liveness and `/api/ready` for database readiness. |
+### 2. Create CI roles and publish images
 
-## Security
+```sh
+terraform -chdir=foundation init
+terraform -chdir=foundation apply
+```
 
-- **Scoped IAM and GitHub OIDC.** Repository and branch restrictions govern short-lived AWS access. Application CI roles publish to their own ECR repositories. The infrastructure CI role is scoped to planning, including remote state reads and lockfile writes. EC2 roles pull their own images and write to their own log groups. The backend role also accesses media objects and its two runtime parameters.
-- **Private hosts.** Application instances have no public IPs or inbound SSH rules. Security groups limit app ingress to the ALB and database ingress to the backend and optional admin host. Launch templates require IMDSv2 and use encrypted EBS volumes. SSM Session Manager provides shell access, including to a temporary private database administration instance.
-- **Secrets and state.** SSM Parameter Store holds the database passwords and JWT key as `SecureString` parameters. Backend startup reads the application database password and JWT key and writes a restricted runtime environment file. PostgreSQL connections verify the RDS hostname and CA. Foundation and application state use a private, versioned, KMS-encrypted S3 bucket with native lockfiles. Bootstrap starts with local state.
-- **Container hardening.** Both Dockerfiles pin base image digests and use non-root distroless runtimes. EC2 starts containers with read-only root filesystems, writable temporary space, all Linux capabilities dropped, and privilege escalation disabled.
+Set the GitHub Actions variable `AWS_ROLE_ARN` in each application repository from its entry in `ci_role_arns`. Use `infrastructure_plan_role_arn` in this repository. Run both application workflows by pushing to `main` and confirm both SHA tags exist in ECR.
 
-## CI and manual deployment
+### 3. Deploy the application with the backend disabled
 
-1. **Application CI** runs on pull requests to `main` and pushes to `main`. The frontend runs TypeScript checks and tests. The backend runs `go vet` and `go test`. Each builds its Docker image and uses Trivy to block high and critical findings. Passing push workflows publish commit-SHA tags to ECR through OIDC and skip tags already present. ECR uses immutable tags and scan-on-push.
-2. **Infrastructure CI** checks Terraform formatting, initialization, validation, and Trivy misconfigurations for `bootstrap/` and `foundation/`. A push to `main` also runs a credentialed `foundation/` plan and reports its result without publishing the raw plan.
-3. **Manual deployment** uses Terraform for provisioning and image selection. Each EC2 host pulls its selected ECR tag at launch. For an update, apply the new image tags, manually refresh the affected Auto Scaling groups, then check target health and the gallery.
+Supply these Terraform inputs privately and keep them available for subsequent runs.
 
-## Deployment status and evidence
+- Set `frontend_image_tag` and `backend_image_tag` to the published SHAs. Match `domain_name` and `frontend_origin` to the hostname and HTTPS origin. For another domain, also update the fixed `API_URL` in the [frontend launch script](application/scripts/frontend.sh.tftpl).
+- Provide distinct `db_password` and `db_app_password` values. Generate a stable `jwt_secret` privately with `openssl rand -hex 32`.
+- Set `enable_db_admin = true`, `enable_backend = false` and leave `enable_nat_gateway` enabled for instance startup.
 
-- **Implemented in source** · The resources and workflows above are defined in the inspected files. The `application/` stack is local work in progress and is outside the current infrastructure CI matrix.
-- **Open deployment checks** · The backend ALB target group probes `/health`, while Go registers `/api/health`. The frontend launch script omits `API_URL`, so Next.js server-side requests fall back to container loopback. The default security groups permit backend ingress from the ALB. Server rendering needs a reachable API origin through a permitted path.
-- **Verified deployment evidence** · Pending capture. The public URL, AWS resource health, workflow runs, and end-to-end behavior remain unverified for this showcase.
-- **Deferred** · CloudFront and automated continuous deployment.
+```sh
+terraform -chdir=application init
+terraform -chdir=application apply
+```
 
-| Evidence placeholder | Status |
-| --- | --- |
-| Live application screenshot | Pending capture |
-| End-to-end demo GIF or video | Pending capture |
-| CI runs, healthy targets and Auto Scaling groups, Terraform apply, and CloudWatch logs | Pending capture |
+While Terraform waits for certificate validation, publish the DNS validation CNAME shown in ACM. Point the gallery hostname at the `alb_dns_name` output.
 
-Use the [evidence checklist](docs/evidence/README.md) for capture and redaction.
+### 4. Initialize PostgreSQL and create the first administrator
 
-## Quick start
+Connect to the temporary admin instance through Session Manager. Install a PostgreSQL client and obtain the trusted RDS CA bundle. Use `psql` with `sslmode=verify-full` and the bundle as `sslrootcert` to connect to `rds_endpoint` on port 5432 as `gallery_admin` in database `gallery`. Use the master password supplied at deployment.
 
-Prerequisites are Terraform 1.11+, authorized AWS access in `us-east-1`, GitHub Actions access, and control of the demo domain's DNS.
+On a fresh database, install the extension required by the first migration and grant the application role permission to create schema objects. At the password prompt enter the same value supplied for `db_app_password`.
 
-1. Apply `bootstrap/` to create the state bucket and KMS key. For a different account or fork, adapt the account-specific backend and IAM references and the GitHub OIDC trust settings before initializing the other stacks.
-2. Apply `foundation/`, configure each repository's `AWS_ROLE_ARN` Actions variable with its assigned role, and publish the frontend and backend images from `main`.
-3. Apply `application/` with those image tags, the domain and origin, and private inputs for the database passwords and JWT key. Add the ACM validation record in DNS while validation is pending, then point the application hostname at the ALB. Keep the backend disabled until PostgreSQL is initialized. Use the optional admin host over Session Manager to create the application database role and give it the rights needed to run migrations.
-4. Address the open deployment checks above before bringing the backend into service. Enable the backend and remove the temporary admin host. Once the backend starts and applies migrations, run its `bootstrap-admin` command in a private session and verify the gallery.
+```sql
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+CREATE ROLE gallery_app LOGIN;
+\password gallery_app
+GRANT CONNECT ON DATABASE gallery TO gallery_app;
+GRANT USAGE, CREATE ON SCHEMA public TO gallery_app;
+```
 
-**Cost and cleanup.** NAT, ALB, EC2, RDS, and storage incur charges. When retiring the environment, remove the application stack before the foundation. Plan for RDS deletion protection and its final snapshot, nonempty S3 buckets and ECR repositories, and retained snapshots or objects. Keep the protected state bucket and KMS key until dependent stacks are removed and their state is no longer needed.
+Set `enable_db_admin = false` and `enable_backend = true`, then repeat `terraform -chdir=application apply`. The [backend launch script](application/scripts/backend.sh.tftpl) starts the container and the server runs migrations. Confirm both target groups are healthy.
 
-## Provenance and license
+In an interactive Session Manager shell on a backend instance, set `ADMIN_EMAIL` to the intended address and run once while the users table is empty.
 
-Separated from [Film Gallery](https://github.com/NeoRecasata/film-gallery) at commit `d7b59e84b874d1e7c9305056662ee3948212bbfb`. Git history retains upstream attribution. The source README declares MIT. See [LICENSE](LICENSE) for the outstanding license notice verification.
+```sh
+sudo docker exec -it gallery-backend /app/server bootstrap-admin --email="${ADMIN_EMAIL}"
+```
+
+Enter the administrator password at the prompt (at least 15 characters, at most 72 bytes). Verify sign-in and gallery access. For later releases, apply the new image tags and manually refresh the affected Auto Scaling groups so existing hosts pick up the new launch templates.
+
+</details>
+
+## Infrastructure teardown and cost considerations
+
+Retire stacks in reverse order, **application → foundation → bootstrap**. Review each destroy plan and preserve any required data first.
+
+1. Empty the media bucket and disable RDS deletion protection before `terraform -chdir=application destroy`. Ensure the final snapshot name `gallery-postgres-final` is available.
+2. Archive any required images and empty both ECR repositories before `terraform -chdir=foundation destroy`.
+3. Retain bootstrap until no stack needs its state. Full retirement requires a recoverable state archive, deliberate removal of both `prevent_destroy` guards and emptying all bucket versions and delete markers before `terraform -chdir=bootstrap destroy`. KMS deletion has a 30-day waiting period.
+
+NAT, ALB, EC2 and RDS incur charges while deployed. Check retained snapshots, S3 versions and the KMS key for ongoing costs after teardown.
+
+## Related repositories
+
+[Next.js frontend](https://github.com/faizalrezaa/gallery-frontend) · [Go backend](https://github.com/faizalrezaa/gallery-backend) · [Terraform infrastructure](https://github.com/faizalrezaa/gallery-infrastructure)
+
+See [LICENSE](LICENSE) for upstream attribution and the outstanding license notice review.
