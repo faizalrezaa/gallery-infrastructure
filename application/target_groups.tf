@@ -35,7 +35,7 @@ resource "aws_lb_target_group" "backend" {
 
   health_check {
     enabled             = true
-    path                = "/health"
+    path                = "/api/ready"
     protocol            = "HTTP"
     port                = "traffic-port"
     healthy_threshold   = 2

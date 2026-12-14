@@ -21,6 +21,7 @@ docker run -d \
   --security-opt no-new-privileges:true \
   --publish 3000:3000 \
   --env NODE_ENV=production \
+  --env API_URL=https://gallery.frlabs.my.id \
   --log-driver awslogs \
   --log-opt awslogs-region="${region}" \
   --log-opt awslogs-group="${log_group}" \
